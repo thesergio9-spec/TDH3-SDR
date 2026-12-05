@@ -56,18 +56,29 @@ class BleGattTransport(
     @Volatile
     private var pendingWrite: CompletableDeferred<Int>? = null
 
-    private var targetAddress: String? = null
+    private val prefs = context.getSharedPreferences("tdh3_ble_prefs", Context.MODE_PRIVATE)
+    private var targetAddress: String? = prefs.getString("last_mac", null)
     private var activeScanCallback: ScanCallback? = null
 
     override val isConnected: Boolean
         get() = connectedFlag && gatt != null && writeChar != null
 
-    override var label: String = "Bluetooth BLE"
+    override var label: String = prefs.getString("last_label", "Bluetooth BLE") ?: "Bluetooth BLE"
         private set
+
+    val savedDeviceAddress: String?
+        get() = targetAddress
+
+    val hasSavedDevice: Boolean
+        get() = !targetAddress.isNullOrBlank()
 
     fun setTargetDevice(address: String, name: String) {
         targetAddress = address
         label = "$name ($address)"
+        prefs.edit()
+            .putString("last_mac", address)
+            .putString("last_label", label)
+            .apply()
     }
 
     fun startScan(onDeviceFound: (BleDeviceItem) -> Unit): Result<Unit> = runCatching {
@@ -183,6 +194,7 @@ class BleGattTransport(
                         }
                         writeDescriptorCompat(g, cccd, enableVal)
                     } else {
+                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                         connectedFlag = true
                         readyDeferred.complete(Result.success(Unit))
                     }
@@ -192,6 +204,7 @@ class BleGattTransport(
                     Log.d(TAG, "onDescriptorWrite uuid=${descriptor.uuid} status=$status")
                     if (!readyDeferred.isCompleted) {
                         if (status == BluetoothGatt.GATT_SUCCESS) {
+                            g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                             connectedFlag = true
                             readyDeferred.complete(Result.success(Unit))
                         } else {
@@ -328,7 +341,7 @@ class BleGattTransport(
             }
 
             // Dejar drenar notificaciones rezagadas antes del próximo reintento
-            delay(250L)
+            delay(120L)
             drainRx()
             throw IOException(
                 "Timeout BLE esperando trama 0x${expectedCmd.toInt().and(0xFF).toString(16)} " +

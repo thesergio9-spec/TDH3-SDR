@@ -210,6 +210,33 @@ class SimulatorTransport : RadioTransport {
                 out.toByteArray()
             }
 
+            TdH3SdrProtocol.CMD_SWEEP_RUN_8BIT -> {
+                rejectIfTx(cmd)
+                val step10Hz = ((tx[2].toLong() and 0xFF) shl 16) or
+                    ((tx[3].toLong() and 0xFF) shl 8) or
+                    (tx[4].toLong() and 0xFF)
+                val count = tx[5].toInt() and 0xFF
+                if (count == 0 || count > 96) throw RadioRejectedException(cmd.toInt() and 0xFF)
+                delay(25L)
+                val out = ByteArrayOutputStream(3 + count)
+                out.write(TdH3SdrProtocol.MAGIC.toInt())
+                out.write(TdH3SdrProtocol.CMD_SWEEP_RUN_8BIT.toInt())
+                out.write(count)
+                var f = sweepStartHz
+                val stepHz = step10Hz * 10L
+                for (i in 0 until count) {
+                    val b = if (simulatedTxActive) {
+                        TdH3SdrProtocol.TX_ABORT_RSSI_8BIT_SENTINEL
+                    } else {
+                        val raw = sampleRssiRaw(f)
+                        if (raw >= 508) 254 else (raw ushr 1)
+                    }
+                    out.write(b)
+                    f += stepHz
+                }
+                out.toByteArray()
+            }
+
             TdH3SdrProtocol.CMD_RESTORE_RX -> {
                 rejectIfTx(cmd)
                 currentFreqHz = vfoRxFreqHz

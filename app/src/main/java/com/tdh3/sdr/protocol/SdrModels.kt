@@ -4,10 +4,15 @@ import java.io.IOException
 
 enum class Modulation(val code: Byte, val label: String) {
     FM(0x00, "FM"),
-    AM(0x01, "AM");
+    AM(0x01, "AM"),
+    USB(0x02, "USB");
 
     companion object {
-        fun fromCode(code: Int): Modulation = if (code == 0) FM else AM
+        fun fromCode(code: Int): Modulation = when (code) {
+            1 -> AM
+            2 -> USB
+            else -> FM
+        }
     }
 }
 
@@ -53,7 +58,9 @@ data class RadioStatus(
     val sMeterBars: Int,
     val sysMode: SysMode,
     val txActive: Boolean = false,
-    val rxAwake: Boolean = true
+    val rxAwake: Boolean = true,
+    val monitorOpen: Boolean = false,
+    val activeModulation: Modulation? = null
 )
 
 data class SpectrumFrame(

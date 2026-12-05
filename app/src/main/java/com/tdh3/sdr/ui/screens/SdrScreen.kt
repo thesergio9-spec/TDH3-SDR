@@ -21,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BookmarkAdd
@@ -30,8 +32,6 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Usb
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -238,6 +238,11 @@ fun SdrScreen(
         BleScannerDialog(
             isScanning = state.isScanningBle,
             devices = state.bleDevices,
+            savedBleLabel = state.savedBleLabel,
+            onReconnectLast = {
+                showBleDialog = false
+                viewModel.connectLastBle()
+            },
             onRescan = onRequestBleScan,
             onSelect = { dev ->
                 showBleDialog = false
@@ -385,7 +390,7 @@ private fun SdrControlsSection(
             label = { Text(if (state.audioMonitorEnabled) "Audio ON" else "Monitor") },
             leadingIcon = {
                 Icon(
-                    if (state.audioMonitorEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                    if (state.audioMonitorEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                     contentDescription = null
                 )
             },
@@ -587,6 +592,8 @@ private fun ConnectionHeader(
 private fun BleScannerDialog(
     isScanning: Boolean,
     devices: List<BleDeviceItem>,
+    savedBleLabel: String?,
+    onReconnectLast: () -> Unit,
     onRescan: () -> Unit,
     onSelect: (BleDeviceItem) -> Unit,
     onDismiss: () -> Unit
@@ -614,10 +621,24 @@ private fun BleScannerDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Activá Bluetooth en el menú de tu TD-H3 (manteniendo el botón BT o desde Menú) y seleccionala abajo:",
+                    text = "Activá Bluetooth en el menú de tu TD-H3 (en td-h3-fw: MENU → 50 BLUETOOTH → ON) y seleccionala abajo:",
                     fontSize = 11.sp,
                     color = SdrColors.TextSecondary
                 )
+                if (savedBleLabel != null) {
+                    Button(
+                        onClick = onReconnectLast,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SdrColors.Cyan.copy(alpha = 0.2f),
+                            contentColor = SdrColors.Cyan
+                        )
+                    ) {
+                        Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.height(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Reconectar rápido: $savedBleLabel", fontSize = 11.sp, maxLines = 1)
+                    }
+                }
                 if (devices.isEmpty()) {
                     Text(
                         text = if (isScanning) "Buscando radios BLE cercanas..." else "No se encontraron dispositivos BLE.",

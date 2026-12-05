@@ -156,6 +156,20 @@ class TdH3SdrProtocolTest {
         val maxDbm = bins.maxOf { TdH3SdrProtocol.rssiRawToDbm(it) }
         assertTrue("Se esperaba pico fuerte cerca de 146.52 MHz, obtenido $maxDbm", maxDbm > -75f)
 
+        // Barrido rápido 8-bit (0x0B) + modulación USB (SSB)
+        val usbRx = sim.exchange(TdH3SdrProtocol.buildSetMod(Modulation.USB), TdH3SdrProtocol.RESP_LEN_SET_MOD)
+        assertEquals(Modulation.USB, TdH3SdrProtocol.parseSetMod(usbRx))
+
+        val run8Rx = sim.exchange(
+            TdH3SdrProtocol.buildSweepRun8Bit(25_000L, 41),
+            3 + 41
+        )
+        val (bins8, aborted8) = TdH3SdrProtocol.parseSweepBatch8Bit(run8Rx)
+        assertFalse(aborted8)
+        assertEquals(41, bins8.size)
+        val maxDbm8 = bins8.maxOf { TdH3SdrProtocol.rssiRawToDbm(it) }
+        assertTrue("Se esperaba pico fuerte 8-bit cerca de 146.52 MHz, obtenido $maxDbm8", maxDbm8 > -75f)
+
         // Restaurar RX
         val rstRx = sim.exchange(TdH3SdrProtocol.buildRestoreRx(), TdH3SdrProtocol.RESP_LEN_RESTORE_RX)
         TdH3SdrProtocol.parseSimpleAck(rstRx, TdH3SdrProtocol.CMD_RESTORE_RX)

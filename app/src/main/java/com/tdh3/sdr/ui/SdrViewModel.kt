@@ -24,6 +24,7 @@ import com.tdh3.sdr.protocol.UsbSerialTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,12 +65,13 @@ data class SdrUiState(
     val registers: List<RegisterEntry> = KEY_BK4819_REGISTERS,
     val serialLog: List<SerialLogEntry> = emptyList(),
     val isScanningBle: Boolean = false,
-    val bleDevices: List<BleDeviceItem> = emptyList()
+    val bleDevices: List<BleDeviceItem> = emptyList(),
+    val savedBleLabel: String? = null
 ) {
     val binCount: Int
         get() {
             val base = TdH3SdrProtocol.computeSweepBins(spanHz, stepHz)
-            return if (connectionState == ConnectionState.CONNECTED_BLE) base.coerceAtMost(40) else base
+            return if (connectionState == ConnectionState.CONNECTED_BLE) base.coerceAtMost(48) else base
         }
 }
 
@@ -81,9 +83,17 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
     private val simTransport = SimulatorTransport()
     private var activeTransport: RadioTransport? = null
     private var workerJob: Job? = null
+    private val pendingCommands = Channel<suspend (RadioTransport) -> Unit>(capacity = Channel.UNLIMITED)
+    @Volatile
+    private var useFast8BitSweep = true
+    @Volatile
+    private var lastUserTuneMs = 0L
 
     private val _uiState = MutableStateFlow(
-        SdrUiState(savedChannels = channelStore.load())
+        SdrUiState(
+            savedChannels = channelStore.load(),
+            savedBleLabel = if (bleTransport.hasSavedDevice) bleTransport.label else null
+        )
     )
     val uiState: StateFlow<SdrUiState> = _uiState.asStateFlow()
 
@@ -128,12 +138,32 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
     fun connectBle(device: BleDeviceItem) {
         stopBleScan()
         bleTransport.setTargetDevice(device.address, device.name)
+        _uiState.update { it.copy(savedBleLabel = bleTransport.label) }
         connectWith(bleTransport, ConnectionState.CONNECTED_BLE)
+    }
+
+    fun connectLastBle() {
+        if (!bleTransport.hasSavedDevice) return
+        stopBleScan()
+        connectWith(bleTransport, ConnectionState.CONNECTED_BLE)
+    }
+
+    private fun enqueueCommand(action: suspend (RadioTransport) -> Unit) {
+        if (activeTransport == null) return
+        pendingCommands.trySend(action)
+    }
+
+    private fun drainPendingCommands() {
+        while (pendingCommands.tryReceive().isSuccess) {
+            // drop stale commands on reconnect/disconnect
+        }
     }
 
     private fun connectWith(transport: RadioTransport, targetState: ConnectionState) {
         viewModelScope.launch {
             stopWorker()
+            drainPendingCommands()
+            useFast8BitSweep = true
             activeTransport?.disconnect()
             _uiState.update {
                 it.copy(
@@ -233,44 +263,37 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAudioMonitor() {
-        val next = !_uiState.value.audioMonitorEnabled
-        _uiState.update { it.copy(audioMonitorEnabled = next) }
-        val transport = activeTransport ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val tx = TdH3SdrProtocol.buildSetAudioMonitor(next)
-                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_AUDIO_MONITOR)
-                logFrame("TX", tx, force = true)
-                logFrame("RX", rx, force = true)
-                val confirmed = TdH3SdrProtocol.parseAudioMonitor(rx)
-                _uiState.update { it.copy(audioMonitorEnabled = confirmed, txBlockedWarning = false) }
-            }.onFailure { err ->
-                if (err is RadioRejectedException) {
-                    _uiState.update { it.copy(txBlockedWarning = true) }
-                } else {
-                    _uiState.update { it.copy(errorMessage = err.message) }
-                }
-            }
+        val state = _uiState.value
+        val next = !state.audioMonitorEnabled
+        val wasSweeping = state.isSweeping
+        _uiState.update {
+            it.copy(
+                audioMonitorEnabled = next,
+                isSweeping = if (next) false else it.isSweeping,
+                sweepsPerSec = if (next) 0f else it.sweepsPerSec
+            )
+        }
+        if (next && wasSweeping) {
+            applyVfoFreqNow(state.tunedFreqHz, state.modulation)
+        }
+        enqueueCommand { transport ->
+            val tx = TdH3SdrProtocol.buildSetAudioMonitor(next)
+            val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_AUDIO_MONITOR)
+            logFrame("TX", tx, force = true)
+            logFrame("RX", rx, force = true)
+            val confirmed = TdH3SdrProtocol.parseAudioMonitor(rx)
+            _uiState.update { it.copy(audioMonitorEnabled = confirmed, txBlockedWarning = false) }
         }
     }
 
     fun restoreFactoryRx() {
-        val transport = activeTransport ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val tx = TdH3SdrProtocol.buildRestoreRx()
-                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_RESTORE_RX)
-                logFrame("TX", tx, force = true)
-                logFrame("RX", rx, force = true)
-                TdH3SdrProtocol.parseSimpleAck(rx, TdH3SdrProtocol.CMD_RESTORE_RX)
-                _uiState.update { it.copy(txBlockedWarning = false) }
-            }.onFailure { err ->
-                if (err is RadioRejectedException) {
-                    _uiState.update { it.copy(txBlockedWarning = true) }
-                } else {
-                    _uiState.update { it.copy(errorMessage = err.message) }
-                }
-            }
+        enqueueCommand { transport ->
+            val tx = TdH3SdrProtocol.buildRestoreRx()
+            val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_RESTORE_RX)
+            logFrame("TX", tx, force = true)
+            logFrame("RX", rx, force = true)
+            TdH3SdrProtocol.parseSimpleAck(rx, TdH3SdrProtocol.CMD_RESTORE_RX)
+            _uiState.update { it.copy(txBlockedWarning = false) }
         }
     }
 
@@ -294,6 +317,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setFrequency(freqHz: Long, recenterIfOutside: Boolean = true) {
         val clamped = freqHz.coerceIn(18_000_000L, 1_300_000_000L)
+        lastUserTuneMs = System.currentTimeMillis()
         _uiState.update { state ->
             val halfSpan = state.spanHz / 2L
             val outside = clamped < (state.centerFreqHz - halfSpan) || clamped > (state.centerFreqHz + halfSpan)
@@ -302,7 +326,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                 centerFreqHz = if (recenterIfOutside && outside) clamped else state.centerFreqHz
             )
         }
-        if (!_uiState.value.isSweeping) {
+        if (!_uiState.value.isSweeping || recenterIfOutside) {
             applyVfoFreqNow(clamped, _uiState.value.modulation)
         }
     }
@@ -342,26 +366,18 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setModulation(modulation: Modulation) {
         _uiState.update { it.copy(modulation = modulation) }
-        val transport = activeTransport ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val tx = TdH3SdrProtocol.buildSetMod(modulation)
-                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_MOD)
-                logFrame("TX", tx, force = true)
-                logFrame("RX", rx, force = true)
-                val confirmed = TdH3SdrProtocol.parseSetMod(rx)
-                _uiState.update { it.copy(modulation = confirmed, txBlockedWarning = false) }
-            }.onFailure { err ->
-                if (err is RadioRejectedException) {
-                    _uiState.update { it.copy(txBlockedWarning = true) }
-                } else {
-                    _uiState.update { it.copy(errorMessage = err.message) }
-                }
-            }
+        enqueueCommand { transport ->
+            val tx = TdH3SdrProtocol.buildSetMod(modulation)
+            val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_MOD)
+            logFrame("TX", tx, force = true)
+            logFrame("RX", rx, force = true)
+            val confirmed = TdH3SdrProtocol.parseSetMod(rx)
+            _uiState.update { it.copy(modulation = confirmed, txBlockedWarning = false) }
         }
     }
 
     fun selectBandPreset(preset: BandPreset) {
+        lastUserTuneMs = System.currentTimeMillis()
         _uiState.update {
             it.copy(
                 centerFreqHz = preset.centerHz,
@@ -373,11 +389,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                 waterfall = emptyList()
             )
         }
-        if (!_uiState.value.isSweeping) {
-            applyVfoFreqNow(preset.centerHz, preset.modulation)
-        } else {
-            setModulation(preset.modulation)
-        }
+        applyVfoFreqNow(preset.centerHz, preset.modulation)
     }
 
     fun saveCurrentChannel(name: String, notes: String) {
@@ -489,21 +501,29 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyVfoFreqNow(freqHz: Long, modulation: Modulation) {
-        val transport = activeTransport ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        lastUserTuneMs = System.currentTimeMillis()
+        enqueueCommand { transport ->
+            val tx = TdH3SdrProtocol.buildSetVfoFreq(freqHz, modulation)
+            val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_VFO_FREQ)
+            logFrame("TX", tx, force = true)
+            logFrame("RX", rx, force = true)
+            TdH3SdrProtocol.parseSimpleAck(rx, TdH3SdrProtocol.CMD_SET_VFO_FREQ)
+            _uiState.update { state ->
+                state.copy(
+                    txBlockedWarning = false,
+                    liveStatus = state.liveStatus.copy(freqHz = freqHz)
+                )
+            }
+        }
+    }
+
+    private suspend fun processPendingCommands(transport: RadioTransport) {
+        while (true) {
+            val action = pendingCommands.tryReceive().getOrNull() ?: break
             runCatching {
-                val tx = TdH3SdrProtocol.buildSetVfoFreq(freqHz, modulation)
-                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_VFO_FREQ)
-                logFrame("TX", tx, force = true)
-                logFrame("RX", rx, force = true)
-                TdH3SdrProtocol.parseSimpleAck(rx, TdH3SdrProtocol.CMD_SET_VFO_FREQ)
-                _uiState.update { state ->
-                    state.copy(
-                        txBlockedWarning = false,
-                        liveStatus = state.liveStatus.copy(freqHz = freqHz)
-                    )
-                }
+                action(transport)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 if (err is RadioRejectedException) {
                     _uiState.update { it.copy(txBlockedWarning = true) }
                 } else {
@@ -518,9 +538,33 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
         workerJob = viewModelScope.launch(Dispatchers.IO) {
             val transport = activeTransport ?: return@launch
             var consecutiveErrors = 0
+            var bleReconnectAttempts = 0
 
-            while (isActive && transport.isConnected) {
+            while (isActive) {
+                if (!transport.isConnected) {
+                    if (transport === bleTransport && bleReconnectAttempts < 2) {
+                        bleReconnectAttempts++
+                        _uiState.update { it.copy(transportLabel = "Reconectando BLE ($bleReconnectAttempts/2)...") }
+                        delay(500L)
+                        val re = bleTransport.connect()
+                        if (re.isSuccess) {
+                            consecutiveErrors = 0
+                            _uiState.update { it.copy(transportLabel = bleTransport.label, errorMessage = null) }
+                            continue
+                        }
+                    }
+                    activeTransport = null
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.DISCONNECTED,
+                            transportLabel = "Desconectado",
+                            sweepsPerSec = 0f
+                        )
+                    }
+                    break
+                }
                 try {
+                    processPendingCommands(transport)
                     val state = _uiState.value
                     if (state.isSweeping) {
                         val t0 = System.currentTimeMillis()
@@ -534,15 +578,39 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                         val startRx = transport.exchange(startTx, TdH3SdrProtocol.RESP_LEN_SWEEP_SET_START)
                         TdH3SdrProtocol.parseSimpleAck(startRx, TdH3SdrProtocol.CMD_SWEEP_SET_START)
 
-                        // Paso 2: Ejecutar barrido por lotes en la radio (0x07)
-                        val runTx = TdH3SdrProtocol.buildSweepRun(effStepHz, bins)
-                        val perBinMs = if (state.connectionState == ConnectionState.CONNECTED_BLE) 22L else (4L + state.settleDelay / 20L)
-                        val batchTimeout = (1_000L + bins * perBinMs).coerceAtMost(6_000L)
-                        val runRx = transport.exchange(runTx, 3 + bins * 2, timeoutMs = batchTimeout)
-                        logFrame("TX", runTx, force = false)
-                        logFrame("RX", runRx.copyOf(minOf(runRx.size, 12)), force = false)
+                        // Paso 2: En BLE (o simulador) preferir 0x0B 8-bit en ráfaga (4x más rápido), con fallback a 0x07
+                        val want8Bit = useFast8BitSweep && bins <= 96 &&
+                            (state.connectionState == ConnectionState.CONNECTED_BLE || state.connectionState == ConnectionState.CONNECTED_SIM)
+                        val (rawBins, abortedByTx) = if (want8Bit) {
+                            try {
+                                val runTx = TdH3SdrProtocol.buildSweepRun8Bit(effStepHz, bins)
+                                val batchTimeout = (1_200L + bins * 16L).coerceAtMost(6_000L)
+                                val runRx = transport.exchange(runTx, 3 + bins, timeoutMs = batchTimeout)
+                                logFrame("TX", runTx, force = false)
+                                logFrame("RX", runRx.copyOf(minOf(runRx.size, 12)), force = false)
+                                TdH3SdrProtocol.parseSweepBatch8Bit(runRx)
+                            } catch (rej: RadioRejectedException) {
+                                if (rej.rejectedCmd == (TdH3SdrProtocol.CMD_SWEEP_RUN_8BIT.toInt() and 0xFF)) {
+                                    // Firmware sin soporte 0x0B: degradar automáticamente a 0x07
+                                    useFast8BitSweep = false
+                                    val runTx = TdH3SdrProtocol.buildSweepRun(effStepHz, bins)
+                                    val batchTimeout = (1_200L + bins * 22L).coerceAtMost(6_000L)
+                                    val runRx = transport.exchange(runTx, 3 + bins * 2, timeoutMs = batchTimeout)
+                                    TdH3SdrProtocol.parseSweepBatch(runRx)
+                                } else {
+                                    throw rej
+                                }
+                            }
+                        } else {
+                            val runTx = TdH3SdrProtocol.buildSweepRun(effStepHz, bins)
+                            val perBinMs = if (state.connectionState == ConnectionState.CONNECTED_BLE) 22L else (4L + state.settleDelay / 20L)
+                            val batchTimeout = (1_000L + bins * perBinMs).coerceAtMost(6_000L)
+                            val runRx = transport.exchange(runTx, 3 + bins * 2, timeoutMs = batchTimeout)
+                            logFrame("TX", runTx, force = false)
+                            logFrame("RX", runRx.copyOf(minOf(runRx.size, 12)), force = false)
+                            TdH3SdrProtocol.parseSweepBatch(runRx)
+                        }
 
-                        val (rawBins, abortedByTx) = TdH3SdrProtocol.parseSweepBatch(runRx)
                         val values = FloatArray(rawBins.size)
                         var peakDbm = -160f
                         var peakFreq = startHz
@@ -574,6 +642,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                         )
 
                         consecutiveErrors = 0
+                        bleReconnectAttempts = 0
                         _uiState.update { cur ->
                             val prevPeak = cur.peakHoldDbm
                             val nextPeak = if (cur.peakHoldEnabled && !abortedByTx) {
@@ -606,7 +675,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                         if (state.connectionState == ConnectionState.CONNECTED_BLE) {
-                            delay(60L)
+                            delay(25L)
                         }
                     } else {
                         // Modo Escucha / Pausa: consultar GET_STATUS (0x01) sin tocar el PLL
@@ -616,18 +685,24 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                         logFrame("RX", rx, force = false)
                         val status = TdH3SdrProtocol.parseGetStatus(rx)
                         consecutiveErrors = 0
+                        bleReconnectAttempts = 0
+                        val allowRadioSync = (System.currentTimeMillis() - lastUserTuneMs) > 1_200L &&
+                            status.freqHz in 18_000_000L..1_300_000_000L
                         _uiState.update { cur ->
                             cur.copy(
                                 txBlockedWarning = status.txActive,
+                                tunedFreqHz = if (allowRadioSync) status.freqHz else cur.tunedFreqHz,
+                                modulation = if (allowRadioSync && status.activeModulation != null) status.activeModulation else cur.modulation,
+                                audioMonitorEnabled = if (allowRadioSync) status.monitorOpen else cur.audioMonitorEnabled,
                                 liveStatus = status
                             )
                         }
-                        delay(200L)
+                        delay(180L)
                     }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (rej: RadioRejectedException) {
-                    // TX activo en la radio: pausar brevemente sin cortar el enlace USB
+                    // TX activo en la radio: pausar brevemente sin cortar el enlace
                     consecutiveErrors = 0
                     _uiState.update {
                         it.copy(
@@ -639,6 +714,17 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: Exception) {
                     consecutiveErrors++
                     if (consecutiveErrors >= maxConsecutiveErrors) {
+                        if (transport === bleTransport && bleReconnectAttempts < 2) {
+                            bleReconnectAttempts++
+                            _uiState.update { it.copy(transportLabel = "Reconectando BLE ($bleReconnectAttempts/2)...") }
+                            runCatching { bleTransport.disconnect() }
+                            delay(400L)
+                            if (bleTransport.connect().isSuccess) {
+                                consecutiveErrors = 0
+                                _uiState.update { it.copy(transportLabel = bleTransport.label, errorMessage = null) }
+                                continue
+                            }
+                        }
                         activeTransport = null
                         runCatching { transport.disconnect() }
                         _uiState.update {
