@@ -509,48 +509,56 @@ def build_code_cave() -> tuple[bytes, dict[str, int]]:
     a.emit(0x7F, 0x00)
     a.ljmp("uart_send")
 
-    # CMD 0x09: SET_VFO_FREQ(f3,f2,f1,f0,mod) -> updates active VFO RAM, enters RX (0x849A), sets mod, redraws LCD
+    # CMD 0x09: SET_VFO_FREQ(f3,f2,f1,f0,mod)
+    # Uses factory ROM routines: 0xC038 (bin->BCD), 0x3AB7 (BCD->bin+calibrated PLL),
+    # 0xABAA (sync active VFO->0x011F..0x012E), 0x849A (Radio_EnterRX), 0xC452 (full LCD redraw).
     a.label("cmd_set_vfo_freq")
     a.lcall("is_tx_active")
     a.jnc("vfo_ok")
     a.emit(0x7F, 0x09)
     a.ljmp("send_err")
     a.label("vfo_ok")
-    a.lcall("copy_arg5_to_scratch")  # SCRATCH_FREQ[0..3]=f3..f0, SCRATCH_DELAY=mod
-    # Load f3..f0 into R4..R7
+    a.lcall("copy_arg5_to_scratch")  # SCRATCH_FREQ[0..3]=f3..f0 (BE 10 Hz), SCRATCH_DELAY=mod
     a.mov_dptr(SCRATCH_FREQ)
-    a.emit(0xE0, 0xFC)              # R4 = f3
-    a.emit(0xA3, 0xE0, 0xFD)        # R5 = f2
-    a.emit(0xA3, 0xE0, 0xFE)        # R6 = f1
-    a.emit(0xA3, 0xE0, 0xFF)        # R7 = f0
-    a.jb(0x36, "vfo_write_b")
-    # VFO A (bit 0x36 == 0): 0x00B9=f3, 0x00CE=f2, 0x00CD=f1, 0x00FB=f0, and 0x0175..0x0178
-    a.mov_dptr(0x00B9); a.emit(0xEC, 0xF0)
-    a.mov_dptr(0x00CE); a.emit(0xED, 0xF0)
-    a.mov_dptr(0x00CD); a.emit(0xEE, 0xF0)
-    a.mov_dptr(0x00FB); a.emit(0xEF, 0xF0)
-    a.mov_dptr(0x0175)
-    a.emit(0xEC, 0xF0, 0xA3, 0xED, 0xF0, 0xA3, 0xEE, 0xF0, 0xA3, 0xEF, 0xF0)
-    a.sjmp("vfo_apply")
-    # VFO B (bit 0x36 == 1): 0x00BA=f3, 0x00D0=f2, 0x00CF=f1, 0x0110=f0, and 0x0179..0x017C
+    a.lcall(0x2A07)                  # R4..R7 = SCRATCH_FREQ[0..3]
+    a.mov_dptr(0x0457)
+    a.lcall(0x3640)                  # XDATA[0x0457..0x045A] = R4..R7
+    a.lcall(0xC038)                  # Convert 32-bit 10Hz freq -> packed BCD at 0x0123..0x0126
+    a.mov_dptr(0x0123)
+    a.lcall(0x2A07)                  # R4=[0x0123]..R7=[0x0126] (LE packed BCD)
+    a.mov_dptr(0x00B8)
+    a.emit(0xE0)                     # A = XDATA[0x00B8] (bit 0: 0=VFO A, 1=VFO B)
+    a.jb(0xE0, "vfo_write_b")
+    # VFO A (0x00B8 bit 0 == 0): RX BCD 0x00DD..0x00E0, TX BCD 0x00E1..0x00E4
+    a.mov_dptr(0x00DD)
+    a.lcall(0x3640)
+    a.mov_dptr(0x00E1)
+    a.lcall(0x3640)
+    a.emit(0xC2, 0x67)               # CLR 0x67 (select VFO A for 0x3AB7)
+    a.sjmp("vfo_compute")
+    # VFO B (0x00B8 bit 0 == 1): RX BCD 0x00FC..0x00FF, TX BCD 0x0100..0x0103
     a.label("vfo_write_b")
-    a.mov_dptr(0x00BA); a.emit(0xEC, 0xF0)
-    a.mov_dptr(0x00D0); a.emit(0xED, 0xF0)
-    a.mov_dptr(0x00CF); a.emit(0xEE, 0xF0)
-    a.mov_dptr(0x0110); a.emit(0xEF, 0xF0)
-    a.mov_dptr(0x0179)
-    a.emit(0xEC, 0xF0, 0xA3, 0xED, 0xF0, 0xA3, 0xEE, 0xF0, 0xA3, 0xEF, 0xF0)
-    a.label("vfo_apply")
-    a.lcall(0x849A)                 # Factory Radio_EnterRX (updates BK4819 + filters + squelch)
-    a.mov_dptr(SCRATCH_DELAY)       # mod byte (0=FM, 1=AM, 0xFF=auto)
+    a.mov_dptr(0x00FC)
+    a.lcall(0x3640)
+    a.mov_dptr(0x0100)
+    a.lcall(0x3640)
+    a.emit(0xD2, 0x67)               # SETB 0x67 (select VFO B for 0x3AB7)
+    a.label("vfo_compute")
+    a.lcall(0x3AB7)                  # Recompute binary freq (0x0175/0x0179) + calibrated PLL regs
+    a.lcall(0xABAA)                  # Sync active VFO -> 0x011F..0x012E (LCD BCD) + 0x0155
+    a.lcall(0xF040)                  # WDT_Kick
+    a.lcall(0x849A)                  # Factory Radio_EnterRX (updates BK4819 + filters + squelch)
+    a.mov_dptr(SCRATCH_DELAY)        # mod byte (0=FM, 1=AM, 0xFF=auto)
     a.emit(0xE0)
     a.cjne_a_imm(0xFF, "vfo_set_mod")
     a.sjmp("vfo_redraw")
     a.label("vfo_set_mod")
-    a.emit(0xFF, 0x7E, 0x00)        # R7=mod, R6=0
-    a.lcall(0xD432)                 # BK4819_SetModulation
+    a.emit(0xFF, 0x7E, 0x00)         # R7=mod, R6=0
+    a.lcall(0xD432)                  # BK4819_SetModulation
     a.label("vfo_redraw")
-    a.lcall(0x7373)                 # Redraw VFO LCD
+    a.emit(0xC2, 0x68)               # CLR 0x68 (redraw VFO without blanking entire LCD)
+    a.lcall(0xC452)                  # Full main-screen LCD redraw (draws 0x011F..0x0122!)
+    a.lcall(0xF040)                  # WDT_Kick
     a.emit(0x7F, 0x09)
     a.lcall("send_hdr")
     a.emit(0x7F, 0x00)
@@ -636,7 +644,7 @@ def patch_firmware(src: Path, dst: Path, unlock_rx: bool = True) -> None:
             buf[off : off + len(NEW_18_MHZ)] = NEW_18_MHZ
 
     dst.write_bytes(buf)
-    print(f"Patched firmware v2.1 (UART1+UART0) written to {dst}")
+    print(f"Patched firmware v2.3 (UART1+UART0 + VFO BCD/LCD + Audio Monitor) written to {dst}")
     print(f"Final size: {len(buf)} bytes ({len(buf):#x}), free before 0xF800: {0xF800 - len(buf)} bytes")
     for k in (
         "hook_u0_magic", "hook_u0_pkt_len", "hook_u0_dispatch",
