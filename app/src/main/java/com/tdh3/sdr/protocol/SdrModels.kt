@@ -29,8 +29,16 @@ enum class ConnectionState(val label: String) {
     DISCONNECTED("Desconectado"),
     CONNECTING("Conectando..."),
     CONNECTED_USB("USB-C Conectado"),
+    CONNECTED_BLE("Bluetooth BLE"),
     CONNECTED_SIM("Simulador RF")
 }
+
+data class BleDeviceItem(
+    val name: String,
+    val address: String,
+    val rssi: Int,
+    val isLikelyTdH3: Boolean
+)
 
 class RadioRejectedException(
     val rejectedCmd: Int,

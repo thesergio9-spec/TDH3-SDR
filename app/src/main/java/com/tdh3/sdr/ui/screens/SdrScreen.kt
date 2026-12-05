@@ -22,6 +22,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Pause
@@ -54,6 +55,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
+import com.tdh3.sdr.protocol.BleDeviceItem
 import com.tdh3.sdr.protocol.ConnectionState
 import com.tdh3.sdr.protocol.DEFAULT_BAND_PRESETS
 import com.tdh3.sdr.protocol.Modulation
@@ -71,10 +76,12 @@ import kotlin.math.roundToLong
 fun SdrScreen(
     state: SdrUiState,
     viewModel: SdrViewModel,
+    onRequestBleScan: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showFreqDialog by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
+    var showBleDialog by remember { mutableStateOf(false) }
 
     val startHz = state.spectrum?.startHz ?: (state.centerFreqHz - state.spanHz / 2L).coerceAtLeast(18_000_000L)
     val stopHz = state.spectrum?.stopHz ?: (startHz + state.spanHz)
@@ -129,6 +136,10 @@ fun SdrScreen(
                     ConnectionHeader(
                         state = state,
                         onConnectUsb = viewModel::connectUsb,
+                        onConnectBle = {
+                            showBleDialog = true
+                            onRequestBleScan()
+                        },
                         onConnectSim = viewModel::connectSimulator,
                         onDisconnect = viewModel::disconnect
                     )
@@ -155,6 +166,10 @@ fun SdrScreen(
                 ConnectionHeader(
                     state = state,
                     onConnectUsb = viewModel::connectUsb,
+                    onConnectBle = {
+                        showBleDialog = true
+                        onRequestBleScan()
+                    },
                     onConnectSim = viewModel::connectSimulator,
                     onDisconnect = viewModel::disconnect
                 )
@@ -213,6 +228,22 @@ fun SdrScreen(
             onConfirm = { name, notes ->
                 viewModel.saveCurrentChannel(name, notes)
                 showSaveDialog = false
+            }
+        )
+    }
+
+    if (showBleDialog) {
+        BleScannerDialog(
+            isScanning = state.isScanningBle,
+            devices = state.bleDevices,
+            onRescan = onRequestBleScan,
+            onSelect = { dev ->
+                showBleDialog = false
+                viewModel.connectBle(dev)
+            },
+            onDismiss = {
+                showBleDialog = false
+                viewModel.stopBleScan()
             }
         )
     }
@@ -462,6 +493,7 @@ private fun SdrControlsSection(
 private fun ConnectionHeader(
     state: SdrUiState,
     onConnectUsb: () -> Unit,
+    onConnectBle: () -> Unit,
     onConnectSim: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -471,13 +503,14 @@ private fun ConnectionHeader(
             .clip(RoundedCornerShape(10.dp))
             .background(SdrColors.Surface)
             .border(1.dp, SdrColors.Border, RoundedCornerShape(10.dp))
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             val dotColor = when (state.connectionState) {
                 ConnectionState.CONNECTED_USB -> SdrColors.Green
+                ConnectionState.CONNECTED_BLE -> SdrColors.Cyan
                 ConnectionState.CONNECTED_SIM -> SdrColors.Amber
                 ConnectionState.CONNECTING -> SdrColors.Cyan
                 ConnectionState.DISCONNECTED -> SdrColors.Red
@@ -495,36 +528,140 @@ private fun ConnectionHeader(
                     text = state.connectionState.label,
                     color = SdrColors.TextPrimary,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp
+                    fontSize = 12.sp
                 )
             }
             Text(
                 text = state.transportLabel,
                 color = SdrColors.TextSecondary,
-                fontSize = 11.sp
+                fontSize = 10.sp
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (state.connectionState == ConnectionState.DISCONNECTED) {
                 Button(
-                    onClick = onConnectUsb,
+                    onClick = onConnectBle,
                     colors = ButtonDefaults.buttonColors(containerColor = SdrColors.Cyan)
                 ) {
-                    Icon(Icons.Default.Usb, contentDescription = null, modifier = Modifier.height(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("USB-C", fontSize = 12.sp)
+                    Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.height(15.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("BT", fontSize = 11.sp)
+                }
+                OutlinedButton(onClick = onConnectUsb) {
+                    Icon(Icons.Default.Usb, contentDescription = null, modifier = Modifier.height(15.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("USB", fontSize = 11.sp)
                 }
                 OutlinedButton(onClick = onConnectSim) {
-                    Text("Simular", fontSize = 12.sp)
+                    Text("Sim", fontSize = 11.sp)
                 }
             } else {
                 OutlinedButton(onClick = onDisconnect) {
-                    Text("Desconectar", fontSize = 12.sp, color = SdrColors.Red)
+                    Text("Desconectar", fontSize = 11.sp, color = SdrColors.Red)
                 }
             }
         }
     }
+}
+
+@Composable
+private fun BleScannerDialog(
+    isScanning: Boolean,
+    devices: List<BleDeviceItem>,
+    onRescan: () -> Unit,
+    onSelect: (BleDeviceItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Conectar TD-H3 por BLE", fontSize = 16.sp)
+                if (isScanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .height(18.dp)
+                            .width(18.dp),
+                        strokeWidth = 2.dp,
+                        color = SdrColors.Cyan
+                    )
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Activá Bluetooth en el menú de tu TD-H3 (manteniendo el botón BT o desde Menú) y seleccionala abajo:",
+                    fontSize = 11.sp,
+                    color = SdrColors.TextSecondary
+                )
+                if (devices.isEmpty()) {
+                    Text(
+                        text = if (isScanning) "Buscando radios BLE cercanas..." else "No se encontraron dispositivos BLE.",
+                        fontSize = 12.sp,
+                        color = SdrColors.Amber
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.height(220.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(devices, key = { it.address }) { dev ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (dev.isLikelyTdH3) SdrColors.Cyan.copy(alpha = 0.14f) else SdrColors.SurfaceElevated
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (dev.isLikelyTdH3) SdrColors.Cyan else SdrColors.Border,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { onSelect(dev) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = dev.name,
+                                        color = if (dev.isLikelyTdH3) SdrColors.Cyan else SdrColors.TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        text = dev.address,
+                                        color = SdrColors.TextSecondary,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                Text(
+                                    text = "${dev.rssi} dBm",
+                                    color = SdrColors.Amber,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRescan) { Text("Re-escanear") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cerrar") }
+        }
+    )
 }
 
 @Composable

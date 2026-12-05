@@ -1,14 +1,17 @@
 package com.tdh3.sdr
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -25,6 +28,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tdh3.sdr.ui.SdrColors
 import com.tdh3.sdr.ui.SdrViewModel
@@ -37,6 +41,14 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: SdrViewModel by viewModels()
 
+    private val blePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.all { it }) {
+            viewModel.startBleScan()
+        }
+    }
+
     private val usbDetachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
@@ -48,7 +60,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Solo procesar el intent USB inicial al crear la actividad, no al rotar la pantalla
         if (savedInstanceState == null) {
             handleUsbIntent(intent)
         }
@@ -95,6 +106,7 @@ class MainActivity : ComponentActivity() {
                         0 -> SdrScreen(
                             state = state,
                             viewModel = viewModel,
+                            onRequestBleScan = ::requestBleAndScan,
                             modifier = Modifier.padding(innerPadding)
                         )
                         1 -> ChannelsScreen(
@@ -114,6 +126,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestBleAndScan() {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            viewModel.startBleScan()
+        } else {
+            blePermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleUsbIntent(intent)
@@ -122,6 +154,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations) {
+            viewModel.stopBleScan()
             viewModel.onAppBackgrounded()
         }
     }

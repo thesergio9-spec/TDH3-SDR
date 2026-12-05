@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tdh3.sdr.data.ChannelStore
 import com.tdh3.sdr.protocol.BandPreset
+import com.tdh3.sdr.protocol.BleDeviceItem
+import com.tdh3.sdr.protocol.BleGattTransport
 import com.tdh3.sdr.protocol.ConnectionState
 import com.tdh3.sdr.protocol.KEY_BK4819_REGISTERS
 import com.tdh3.sdr.protocol.Modulation
@@ -59,7 +61,9 @@ data class SdrUiState(
     val sweepsPerSec: Float = 0f,
     val savedChannels: List<SavedChannel> = emptyList(),
     val registers: List<RegisterEntry> = KEY_BK4819_REGISTERS,
-    val serialLog: List<SerialLogEntry> = emptyList()
+    val serialLog: List<SerialLogEntry> = emptyList(),
+    val isScanningBle: Boolean = false,
+    val bleDevices: List<BleDeviceItem> = emptyList()
 ) {
     val binCount: Int
         get() = TdH3SdrProtocol.computeSweepBins(spanHz, stepHz)
@@ -69,6 +73,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
     private val channelStore = ChannelStore(application.applicationContext)
     private val usbTransport = UsbSerialTransport(application.applicationContext)
+    private val bleTransport = BleGattTransport(application.applicationContext)
     private val simTransport = SimulatorTransport()
     private var activeTransport: RadioTransport? = null
     private var workerJob: Job? = null
@@ -88,6 +93,38 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectSimulator() {
         connectWith(simTransport, ConnectionState.CONNECTED_SIM)
+    }
+
+    fun startBleScan() {
+        _uiState.update { it.copy(bleDevices = emptyList(), isScanningBle = true, errorMessage = null) }
+        val res = bleTransport.startScan { dev ->
+            _uiState.update { state ->
+                val filtered = state.bleDevices.filterNot { it.address == dev.address }
+                val sorted = (filtered + dev).sortedWith(
+                    compareByDescending<BleDeviceItem> { it.isLikelyTdH3 }.thenByDescending { it.rssi }
+                )
+                state.copy(bleDevices = sorted)
+            }
+        }
+        if (res.isFailure) {
+            _uiState.update {
+                it.copy(
+                    isScanningBle = false,
+                    errorMessage = res.exceptionOrNull()?.message ?: "Error iniciando escaneo BLE"
+                )
+            }
+        }
+    }
+
+    fun stopBleScan() {
+        bleTransport.stopScan()
+        _uiState.update { it.copy(isScanningBle = false) }
+    }
+
+    fun connectBle(device: BleDeviceItem) {
+        stopBleScan()
+        bleTransport.setTargetDevice(device.address, device.name)
+        connectWith(bleTransport, ConnectionState.CONNECTED_BLE)
     }
 
     private fun connectWith(transport: RadioTransport, targetState: ConnectionState) {
@@ -610,6 +647,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        bleTransport.stopScan()
         stopWorker()
     }
 }
