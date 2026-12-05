@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CH340 / CH341 (QinHeng) -->
+    <usb-device vendor-id="6790" product-id="29987" />
+    <usb-device vendor-id="6790" product-id="21795" />
+    <usb-device vendor-id="6790" />
+
+    <!-- Silicon Labs CP210x -->
+    <usb-device vendor-id="4292" product-id="60000" />
+    <usb-device vendor-id="4292" />
+
+    <!-- FTDI -->
+    <usb-device vendor-id="1027" />
+
+    <!-- Prolific PL2303 -->
+    <usb-device vendor-id="1659" />
+</resources>
