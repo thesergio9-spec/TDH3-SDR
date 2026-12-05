@@ -66,7 +66,10 @@ data class SdrUiState(
     val bleDevices: List<BleDeviceItem> = emptyList()
 ) {
     val binCount: Int
-        get() = TdH3SdrProtocol.computeSweepBins(spanHz, stepHz)
+        get() {
+            val base = TdH3SdrProtocol.computeSweepBins(spanHz, stepHz)
+            return if (connectionState == ConnectionState.CONNECTED_BLE) base.coerceAtMost(40) else base
+        }
 }
 
 class SdrViewModel(application: Application) : AndroidViewModel(application) {
@@ -149,7 +152,9 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 startWorker()
-                refreshKeyRegisters()
+                if (targetState != ConnectionState.CONNECTED_BLE) {
+                    refreshKeyRegisters()
+                }
             } else {
                 activeTransport = null
                 _uiState.update {
@@ -164,12 +169,12 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             stopWorker()
             val transport = activeTransport
             activeTransport = null
             if (transport != null && transport.isConnected) {
-                // Intentar restaurar el VFO RX de fábrica antes de soltar el puerto
+                // Restaurar VFO RX solo si no hay contención (timeout corto)
                 runCatching {
                     val tx = TdH3SdrProtocol.buildRestoreRx()
                     transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_RESTORE_RX, timeoutMs = 250L)
@@ -504,7 +509,8 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
                         // Paso 2: Ejecutar barrido por lotes en la radio (0x07)
                         val runTx = TdH3SdrProtocol.buildSweepRun(effStepHz, bins)
-                        val batchTimeout = (800L + bins * (4L + state.settleDelay / 20L)).coerceAtMost(6_000L)
+                        val perBinMs = if (state.connectionState == ConnectionState.CONNECTED_BLE) 22L else (4L + state.settleDelay / 20L)
+                        val batchTimeout = (1_000L + bins * perBinMs).coerceAtMost(6_000L)
                         val runRx = transport.exchange(runTx, 3 + bins * 2, timeoutMs = batchTimeout)
                         logFrame("TX", runTx, force = false)
                         logFrame("RX", runRx.copyOf(minOf(runRx.size, 12)), force = false)
@@ -571,6 +577,9 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                                     txActive = abortedByTx
                                 )
                             )
+                        }
+                        if (state.connectionState == ConnectionState.CONNECTED_BLE) {
+                            delay(60L)
                         }
                     } else {
                         // Modo Escucha / Pausa: consultar GET_STATUS (0x01) sin tocar el PLL
