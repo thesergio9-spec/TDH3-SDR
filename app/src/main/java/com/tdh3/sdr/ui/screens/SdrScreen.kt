@@ -428,13 +428,12 @@ private fun SdrControlsSection(
             color = SdrColors.TextSecondary,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-            modifier = Modifier.width(44.dp)
+            modifier = Modifier.width(54.dp)
         )
         Slider(
             value = state.settleDelay.toFloat(),
             onValueChange = { viewModel.setSettleDelay(it.roundToInt()) },
-            valueRange = 1f..15f,
-            steps = 13,
+            valueRange = 20f..255f,
             modifier = Modifier
                 .weight(0.75f)
                 .height(22.dp)

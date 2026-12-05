@@ -39,7 +39,7 @@ data class SdrUiState(
     val centerFreqHz: Long = 146_000_000L,
     val spanHz: Long = 2_000_000L,
     val stepHz: Long = 25_000L,
-    val settleDelay: Int = 4,
+    val settleDelay: Int = 200,
     val modulation: Modulation = Modulation.FM,
     val isSweeping: Boolean = true,
     val peakHoldEnabled: Boolean = true,
@@ -272,7 +272,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSettleDelay(delayCycles: Int) {
-        _uiState.update { it.copy(settleDelay = delayCycles.coerceIn(1, 15)) }
+        _uiState.update { it.copy(settleDelay = delayCycles.coerceIn(20, 255)) }
     }
 
     fun setModulation(modulation: Modulation) {
@@ -467,7 +467,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
 
                         // Paso 2: Ejecutar barrido por lotes en la radio (0x07)
                         val runTx = TdH3SdrProtocol.buildSweepRun(effStepHz, bins)
-                        val batchTimeout = (500L + bins * (8L + state.settleDelay * 3L)).coerceAtMost(4_000L)
+                        val batchTimeout = (800L + bins * (4L + state.settleDelay / 20L)).coerceAtMost(6_000L)
                         val runRx = transport.exchange(runTx, 3 + bins * 2, timeoutMs = batchTimeout)
                         logFrame("TX", runTx, force = false)
                         logFrame("RX", runRx.copyOf(minOf(runRx.size, 12)), force = false)
