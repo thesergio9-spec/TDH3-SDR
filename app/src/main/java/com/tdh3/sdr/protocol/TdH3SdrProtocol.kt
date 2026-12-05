@@ -19,6 +19,8 @@ object TdH3SdrProtocol {
     const val CMD_SWEEP_SET_START: Byte = 0x06
     const val CMD_SWEEP_RUN: Byte = 0x07
     const val CMD_RESTORE_RX: Byte = 0x08
+    const val CMD_SET_VFO_FREQ: Byte = 0x09
+    const val CMD_SET_AUDIO_MONITOR: Byte = 0x0A
 
     const val RESP_LEN_GET_STATUS = 13
     const val RESP_LEN_TUNE_AND_RSSI = 4
@@ -27,6 +29,8 @@ object TdH3SdrProtocol {
     const val RESP_LEN_WRITE_BK_REG = 3
     const val RESP_LEN_SWEEP_SET_START = 3
     const val RESP_LEN_RESTORE_RX = 3
+    const val RESP_LEN_SET_VFO_FREQ = 3
+    const val RESP_LEN_SET_AUDIO_MONITOR = 3
 
     const val TX_ABORT_RSSI_SENTINEL = 0xFFFF
     const val BK_REG_CONTROL = 0x30
@@ -190,6 +194,38 @@ object TdH3SdrProtocol {
     fun buildRestoreRx(): ByteArray = byteArrayOf(
         MAGIC, CMD_RESTORE_RX, 0x00, 0x00, 0x00, 0x00, 0x00
     )
+
+    fun buildSetVfoFreq(freqHz: Long, modulation: Modulation? = null): ByteArray {
+        val units10Hz = (freqHz / 10L).coerceIn(0L, 0xFFFFFFFFL)
+        val modByte = modulation?.code ?: 0xFF.toByte()
+        return byteArrayOf(
+            MAGIC,
+            CMD_SET_VFO_FREQ,
+            ((units10Hz ushr 24) and 0xFF).toByte(),
+            ((units10Hz ushr 16) and 0xFF).toByte(),
+            ((units10Hz ushr 8) and 0xFF).toByte(),
+            (units10Hz and 0xFF).toByte(),
+            modByte
+        )
+    }
+
+    fun buildSetAudioMonitor(enabled: Boolean): ByteArray = byteArrayOf(
+        MAGIC,
+        CMD_SET_AUDIO_MONITOR,
+        if (enabled) 0x01 else 0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00
+    )
+
+    fun parseAudioMonitor(rx: ByteArray): Boolean {
+        checkNotRejected(rx)
+        require(rx.size >= RESP_LEN_SET_AUDIO_MONITOR && rx[0] == MAGIC && rx[1] == CMD_SET_AUDIO_MONITOR) {
+            "Cabecera SET_AUDIO_MONITOR inválida"
+        }
+        return (rx[2].toInt() and 0xFF) != 0
+    }
 
     fun parseSimpleAck(rx: ByteArray, expectedCmd: Byte) {
         checkNotRejected(rx)

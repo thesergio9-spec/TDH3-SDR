@@ -160,6 +160,24 @@ class TdH3SdrProtocolTest {
         val rstRx = sim.exchange(TdH3SdrProtocol.buildRestoreRx(), TdH3SdrProtocol.RESP_LEN_RESTORE_RX)
         TdH3SdrProtocol.parseSimpleAck(rstRx, TdH3SdrProtocol.CMD_RESTORE_RX)
 
+        // Cambiar VFO real (0x09) y comprobar que GET_STATUS refleja la nueva frecuencia
+        val vfoRx = sim.exchange(
+            TdH3SdrProtocol.buildSetVfoFreq(121_500_000L, Modulation.AM),
+            TdH3SdrProtocol.RESP_LEN_SET_VFO_FREQ
+        )
+        TdH3SdrProtocol.parseSimpleAck(vfoRx, TdH3SdrProtocol.CMD_SET_VFO_FREQ)
+        val stVfo = TdH3SdrProtocol.parseGetStatus(
+            sim.exchange(TdH3SdrProtocol.buildGetStatus(), TdH3SdrProtocol.RESP_LEN_GET_STATUS)
+        )
+        assertEquals(121_500_000L, stVfo.freqHz)
+
+        // Activar Audio Monitor (0x0A)
+        val monRx = sim.exchange(
+            TdH3SdrProtocol.buildSetAudioMonitor(true),
+            TdH3SdrProtocol.RESP_LEN_SET_AUDIO_MONITOR
+        )
+        assertTrue(TdH3SdrProtocol.parseAudioMonitor(monRx))
+
         // Simular TX activo: GET_STATUS informa txActive=true y SWEEP_RUN es rechazado
         sim.simulatedTxActive = true
         val stRx = sim.exchange(TdH3SdrProtocol.buildGetStatus(), TdH3SdrProtocol.RESP_LEN_GET_STATUS)

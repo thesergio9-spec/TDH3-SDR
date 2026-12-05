@@ -217,6 +217,28 @@ class SimulatorTransport : RadioTransport {
                 byteArrayOf(TdH3SdrProtocol.MAGIC, TdH3SdrProtocol.CMD_RESTORE_RX, 0x00)
             }
 
+            TdH3SdrProtocol.CMD_SET_VFO_FREQ -> {
+                rejectIfTx(cmd)
+                val units10Hz = ((tx[2].toLong() and 0xFF) shl 24) or
+                    ((tx[3].toLong() and 0xFF) shl 16) or
+                    ((tx[4].toLong() and 0xFF) shl 8) or
+                    (tx[5].toLong() and 0xFF)
+                vfoRxFreqHz = units10Hz * 10L
+                currentFreqHz = vfoRxFreqHz
+                val modByte = tx[6].toInt() and 0xFF
+                if (modByte != 0xFF) {
+                    currentMod = Modulation.fromCode(modByte)
+                }
+                registers[0x30] = 0xBFF1
+                byteArrayOf(TdH3SdrProtocol.MAGIC, TdH3SdrProtocol.CMD_SET_VFO_FREQ, 0x00)
+            }
+
+            TdH3SdrProtocol.CMD_SET_AUDIO_MONITOR -> {
+                rejectIfTx(cmd)
+                val en = if ((tx[2].toInt() and 0xFF) != 0) 0x01.toByte() else 0x00.toByte()
+                byteArrayOf(TdH3SdrProtocol.MAGIC, TdH3SdrProtocol.CMD_SET_AUDIO_MONITOR, en)
+            }
+
             else -> error("Comando desconocido en simulador: $cmd")
         }
     }

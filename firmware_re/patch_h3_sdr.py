@@ -16,7 +16,7 @@ from pathlib import Path
 
 EXPECTED_SIZE = 0xF0E7
 CODE_CAVE_START = 0xF100
-BOOTLOADER_LIMIT = 0xF450  # bootloader starts at 0xF800
+BOOTLOADER_LIMIT = 0xF580  # bootloader starts at 0xF800
 
 HOOKS = {
     # UART0 (Bluetooth / secondary)
@@ -38,6 +38,7 @@ SCRATCH_DELAY = 0x0494   # 1 byte settle loops
 SCRATCH_STEP = 0x0495    # 3 bytes big-endian (10 Hz units)
 SCRATCH_COUNT = 0x0498   # 1 byte remaining bins
 SCRATCH_UART = 0x0499    # 0 = UART1 (0xEBC0 wired), 1 = UART0 (0xF035 BT)
+SCRATCH_SAVED_SQL = 0x049A  # saved squelch level for audio monitor toggle
 
 
 class Asm8051:
@@ -225,8 +226,14 @@ def build_code_cave() -> tuple[bytes, dict[str, int]]:
     a.cjne_a_imm(0x07, "chk_08")
     a.ljmp("cmd_sweep_run")
     a.label("chk_08")
-    a.cjne_a_imm(0x08, "cmd_ret")
+    a.cjne_a_imm(0x08, "chk_09")
     a.ljmp("cmd_restore_rx")
+    a.label("chk_09")
+    a.cjne_a_imm(0x09, "chk_0a")
+    a.ljmp("cmd_set_vfo_freq")
+    a.label("chk_0a")
+    a.cjne_a_imm(0x0A, "cmd_ret")
+    a.ljmp("cmd_set_monitor")
     a.label("cmd_ret")
     a.emit(0x22)                    # RET
 
@@ -502,6 +509,91 @@ def build_code_cave() -> tuple[bytes, dict[str, int]]:
     a.emit(0x7F, 0x00)
     a.ljmp("uart_send")
 
+    # CMD 0x09: SET_VFO_FREQ(f3,f2,f1,f0,mod) -> updates active VFO RAM, enters RX (0x849A), sets mod, redraws LCD
+    a.label("cmd_set_vfo_freq")
+    a.lcall("is_tx_active")
+    a.jnc("vfo_ok")
+    a.emit(0x7F, 0x09)
+    a.ljmp("send_err")
+    a.label("vfo_ok")
+    a.lcall("copy_arg5_to_scratch")  # SCRATCH_FREQ[0..3]=f3..f0, SCRATCH_DELAY=mod
+    # Load f3..f0 into R4..R7
+    a.mov_dptr(SCRATCH_FREQ)
+    a.emit(0xE0, 0xFC)              # R4 = f3
+    a.emit(0xA3, 0xE0, 0xFD)        # R5 = f2
+    a.emit(0xA3, 0xE0, 0xFE)        # R6 = f1
+    a.emit(0xA3, 0xE0, 0xFF)        # R7 = f0
+    a.jb(0x36, "vfo_write_b")
+    # VFO A (bit 0x36 == 0): 0x00B9=f3, 0x00CE=f2, 0x00CD=f1, 0x00FB=f0, and 0x0175..0x0178
+    a.mov_dptr(0x00B9); a.emit(0xEC, 0xF0)
+    a.mov_dptr(0x00CE); a.emit(0xED, 0xF0)
+    a.mov_dptr(0x00CD); a.emit(0xEE, 0xF0)
+    a.mov_dptr(0x00FB); a.emit(0xEF, 0xF0)
+    a.mov_dptr(0x0175)
+    a.emit(0xEC, 0xF0, 0xA3, 0xED, 0xF0, 0xA3, 0xEE, 0xF0, 0xA3, 0xEF, 0xF0)
+    a.sjmp("vfo_apply")
+    # VFO B (bit 0x36 == 1): 0x00BA=f3, 0x00D0=f2, 0x00CF=f1, 0x0110=f0, and 0x0179..0x017C
+    a.label("vfo_write_b")
+    a.mov_dptr(0x00BA); a.emit(0xEC, 0xF0)
+    a.mov_dptr(0x00D0); a.emit(0xED, 0xF0)
+    a.mov_dptr(0x00CF); a.emit(0xEE, 0xF0)
+    a.mov_dptr(0x0110); a.emit(0xEF, 0xF0)
+    a.mov_dptr(0x0179)
+    a.emit(0xEC, 0xF0, 0xA3, 0xED, 0xF0, 0xA3, 0xEE, 0xF0, 0xA3, 0xEF, 0xF0)
+    a.label("vfo_apply")
+    a.lcall(0x849A)                 # Factory Radio_EnterRX (updates BK4819 + filters + squelch)
+    a.mov_dptr(SCRATCH_DELAY)       # mod byte (0=FM, 1=AM, 0xFF=auto)
+    a.emit(0xE0)
+    a.cjne_a_imm(0xFF, "vfo_set_mod")
+    a.sjmp("vfo_redraw")
+    a.label("vfo_set_mod")
+    a.emit(0xFF, 0x7E, 0x00)        # R7=mod, R6=0
+    a.lcall(0xD432)                 # BK4819_SetModulation
+    a.label("vfo_redraw")
+    a.lcall(0x7373)                 # Redraw VFO LCD
+    a.emit(0x7F, 0x09)
+    a.lcall("send_hdr")
+    a.emit(0x7F, 0x00)
+    a.ljmp("uart_send")
+
+    # CMD 0x0A: SET_AUDIO_MONITOR(en) -> en=1 forces SQL=0 (speaker open), en=0 restores SQL
+    a.label("cmd_set_monitor")
+    a.lcall("is_tx_active")
+    a.jnc("mon_ok")
+    a.emit(0x7F, 0x0A)
+    a.ljmp("send_err")
+    a.label("mon_ok")
+    a.mov_dptr(0x0481)
+    a.emit(0xE0)                    # A = en
+    a.jz("mon_off")
+    # Save current squelch (0x014C) if non-zero, then set 0x014C = 0
+    a.mov_dptr(0x014C)
+    a.emit(0xE0)
+    a.jz("mon_apply_on")
+    a.mov_dptr(SCRATCH_SAVED_SQL)
+    a.emit(0xF0)
+    a.label("mon_apply_on")
+    a.mov_dptr(0x014C)
+    a.emit(0xE4, 0xF0)              # SQL = 0 (Monitor open!)
+    a.lcall(0x849A)                 # Re-enter RX -> sets bit 0x2B=1 & opens speaker
+    a.emit(0x7F, 0x0A)
+    a.lcall("send_hdr")
+    a.emit(0x7F, 0x01)
+    a.ljmp("uart_send")
+    a.label("mon_off")
+    a.mov_dptr(SCRATCH_SAVED_SQL)
+    a.emit(0xE0)
+    a.jnz("mon_restore_val")
+    a.emit(0x74, 0x03)              # default SQL = 3
+    a.label("mon_restore_val")
+    a.mov_dptr(0x014C)
+    a.emit(0xF0)
+    a.lcall(0x849A)
+    a.emit(0x7F, 0x0A)
+    a.lcall("send_hdr")
+    a.emit(0x7F, 0x00)
+    a.ljmp("uart_send")
+
     return a.assemble()
 
 
@@ -551,7 +643,8 @@ def patch_firmware(src: Path, dst: Path, unlock_rx: bool = True) -> None:
         "hook_u1_pkt_len", "hook_u1_dispatch", "uart_send",
         "is_tx_active", "bk_tune_rx_pll",
         "cmd_get_status", "cmd_tune_rssi", "cmd_set_mod",
-        "cmd_read_reg", "cmd_write_reg", "cmd_sweep_start", "cmd_sweep_run", "cmd_restore_rx",
+        "cmd_read_reg", "cmd_write_reg", "cmd_sweep_start", "cmd_sweep_run",
+        "cmd_restore_rx", "cmd_set_vfo_freq", "cmd_set_monitor",
     ):
         print(f"  {k:20s} @ {labels[k]:#06x}")
 

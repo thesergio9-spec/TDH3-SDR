@@ -30,6 +30,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -374,6 +376,22 @@ private fun SdrControlsSection(
             colors = FilterChipDefaults.filterChipColors(
                 selectedContainerColor = SdrColors.Cyan.copy(alpha = 0.2f),
                 selectedLabelColor = SdrColors.Cyan
+            )
+        )
+
+        FilterChip(
+            selected = state.audioMonitorEnabled,
+            onClick = viewModel::toggleAudioMonitor,
+            label = { Text(if (state.audioMonitorEnabled) "Audio ON" else "Monitor") },
+            leadingIcon = {
+                Icon(
+                    if (state.audioMonitorEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                    contentDescription = null
+                )
+            },
+            colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = SdrColors.Green.copy(alpha = 0.22f),
+                selectedLabelColor = SdrColors.Green
             )
         )
 

@@ -44,6 +44,7 @@ data class SdrUiState(
     val settleDelay: Int = 200,
     val modulation: Modulation = Modulation.FM,
     val isSweeping: Boolean = true,
+    val audioMonitorEnabled: Boolean = false,
     val peakHoldEnabled: Boolean = true,
     val squelchDbm: Float = -102f,
     val verboseLog: Boolean = false,
@@ -226,8 +227,30 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
         val next = !_uiState.value.isSweeping
         _uiState.update { it.copy(isSweeping = next, sweepsPerSec = if (next) it.sweepsPerSec else 0f) }
         if (!next) {
-            // Al pasar a modo Escucha/Pausa, sintonizar limpio en la frecuencia elegida
-            tuneSingleNow(_uiState.value.tunedFreqHz)
+            // Al pasar a Escuchar, sintonizar el VFO real de la radio (y pantalla LCD) en la frecuencia elegida
+            applyVfoFreqNow(_uiState.value.tunedFreqHz, _uiState.value.modulation)
+        }
+    }
+
+    fun toggleAudioMonitor() {
+        val next = !_uiState.value.audioMonitorEnabled
+        _uiState.update { it.copy(audioMonitorEnabled = next) }
+        val transport = activeTransport ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val tx = TdH3SdrProtocol.buildSetAudioMonitor(next)
+                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_AUDIO_MONITOR)
+                logFrame("TX", tx, force = true)
+                logFrame("RX", rx, force = true)
+                val confirmed = TdH3SdrProtocol.parseAudioMonitor(rx)
+                _uiState.update { it.copy(audioMonitorEnabled = confirmed, txBlockedWarning = false) }
+            }.onFailure { err ->
+                if (err is RadioRejectedException) {
+                    _uiState.update { it.copy(txBlockedWarning = true) }
+                } else {
+                    _uiState.update { it.copy(errorMessage = err.message) }
+                }
+            }
         }
     }
 
@@ -280,7 +303,7 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (!_uiState.value.isSweeping) {
-            tuneSingleNow(clamped)
+            applyVfoFreqNow(clamped, _uiState.value.modulation)
         }
     }
 
@@ -345,11 +368,16 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
                 tunedFreqHz = preset.centerHz,
                 spanHz = preset.spanHz,
                 stepHz = preset.stepHz,
+                modulation = preset.modulation,
                 peakHoldDbm = null,
                 waterfall = emptyList()
             )
         }
-        setModulation(preset.modulation)
+        if (!_uiState.value.isSweeping) {
+            applyVfoFreqNow(preset.centerHz, preset.modulation)
+        } else {
+            setModulation(preset.modulation)
+        }
     }
 
     fun saveCurrentChannel(name: String, notes: String) {
@@ -372,11 +400,14 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 centerFreqHz = channel.freqHz,
                 tunedFreqHz = channel.freqHz,
+                modulation = channel.modulation,
+                isSweeping = false,
+                sweepsPerSec = 0f,
                 peakHoldDbm = null,
                 waterfall = emptyList()
             )
         }
-        setModulation(channel.modulation)
+        applyVfoFreqNow(channel.freqHz, channel.modulation)
     }
 
     fun deleteChannel(id: Long) {
@@ -457,30 +488,26 @@ class SdrViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun tuneSingleNow(freqHz: Long) {
+    private fun applyVfoFreqNow(freqHz: Long, modulation: Modulation) {
         val transport = activeTransport ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val tx = TdH3SdrProtocol.buildTuneAndRssi(freqHz, _uiState.value.settleDelay)
-                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_TUNE_AND_RSSI)
-                logFrame("TX", tx, force = false)
-                logFrame("RX", rx, force = false)
-                val raw = TdH3SdrProtocol.parseTuneAndRssi(rx)
-                val dbm = TdH3SdrProtocol.rssiRawToDbm(raw)
+                val tx = TdH3SdrProtocol.buildSetVfoFreq(freqHz, modulation)
+                val rx = transport.exchange(tx, TdH3SdrProtocol.RESP_LEN_SET_VFO_FREQ)
+                logFrame("TX", tx, force = true)
+                logFrame("RX", rx, force = true)
+                TdH3SdrProtocol.parseSimpleAck(rx, TdH3SdrProtocol.CMD_SET_VFO_FREQ)
                 _uiState.update { state ->
                     state.copy(
                         txBlockedWarning = false,
-                        liveStatus = state.liveStatus.copy(
-                            freqHz = freqHz,
-                            rssiRaw = raw,
-                            rssiDbm = dbm,
-                            sMeterBars = barsFromDbm(dbm)
-                        )
+                        liveStatus = state.liveStatus.copy(freqHz = freqHz)
                     )
                 }
             }.onFailure { err ->
                 if (err is RadioRejectedException) {
                     _uiState.update { it.copy(txBlockedWarning = true) }
+                } else {
+                    _uiState.update { it.copy(errorMessage = err.message) }
                 }
             }
         }
